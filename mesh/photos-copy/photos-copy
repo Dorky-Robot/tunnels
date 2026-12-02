@@ -1,0 +1,203 @@
+#!/bin/sh
+# photos-copy: the photo library's second copy, WD6TB -> Orange4TB, on dr1 (d-208).
+#
+# WD6TB stays a mirror; this keeps one separate copy of the library on
+# Orange4TB, refreshed now and then. It adds and updates, never deletes: a
+# file gone from WD6TB stays in the copy until a person removes it. WD6TB is
+# only ever read (no --delete, no --remove-source-files, nothing written there).
+#
+#   photos-copy start [--bwlimit KB/s] [--trial N]   detach a refresh; prints the log
+#   photos-copy stop                                 pause: end the running copy (start carries on)
+#   photos-copy status                               running? last progress, last final line
+#   photos-copy probe [N]                            bahay's answer time and a cold preview read
+#   photos-copy verify                               checksum every file against the source (slow)
+#   photos-copy run ...                              the refresh itself, in the foreground
+#
+# Every run writes a log under ~/Library/Logs/photos-copy/ and ends with one
+# line that starts "photos-copy: DONE" or "photos-copy: FAILED". The newest final
+# line is also kept in ~/Library/Logs/photos-copy/last and beside the copy in
+# /Volumes/Orange4TB/photos/LAST-RUN, so a stopped refresh shows as an old date.
+#
+# Start it over the tailnet path (Tailscale SSH): a process started there can
+# read WD6TB; a launchd job cannot (macOS privacy), see state/projects/bahay.md.
+set -u
+
+SRC=/Volumes/WD6TB
+SRC_MOUNT=/Volumes/WD6TB
+FOLDERS="Media raw"
+DST_MOUNT=/Volumes/Orange4TB
+DST=$DST_MOUNT/photos
+RSYNC=/opt/homebrew/bin/rsync
+LOGDIR=$HOME/Library/Logs/photos-copy
+LOCK=$LOGDIR/running
+BWLIMIT=${PHOTOS_COPY_BWLIMIT:-40000}   # KB/s: about half of the 72 MB/s measured unthrottled 12-02 (state/projects/mesh.md)
+SPARE_KB=$((20 * 1024 * 1024))          # leave at least 20 GiB free on Orange4TB
+PREVIEWS=$SRC/bahay-previews
+
+now() { date '+%Y-%m-%dT%H:%M:%S%z'; }
+die() { echo "photos-copy: $*" >&2; exit 2; }
+
+mounted() { [ "$(df -P "$1" 2>/dev/null | awk 'NR==2{print $6}')" = "$1" ]; }
+
+preflight() {
+  [ -x "$RSYNC" ] || die "no $RSYNC"
+  mounted "$SRC_MOUNT" || die "$SRC_MOUNT is not mounted"
+  mounted "$DST_MOUNT" || die "$DST_MOUNT is not mounted (refusing to fill the boot disk)"
+  [ "$(stat -f %d "$SRC_MOUNT")" != "$(stat -f %d "$DST_MOUNT")" ] || die "source and copy on one device"
+  for f in $FOLDERS; do [ -d "$SRC/$f" ] || die "no $SRC/$f"; done
+}
+
+lock_held() {
+  [ -f "$LOCK" ] || return 1
+  pid=$(cat "$LOCK" 2>/dev/null)
+  [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+}
+
+cmd_run() {
+  trial=0
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --bwlimit) BWLIMIT=$2; shift 2 ;;
+      --trial) trial=$2; shift 2 ;;
+      *) die "run: unknown $1" ;;
+    esac
+  done
+  mkdir -p "$LOGDIR"
+  preflight
+  lock_held && die "a run is already going (pid $(cat "$LOCK"))"
+  echo $$ > "$LOCK"
+  final=""
+  finish() {
+    rc=$1
+    if [ -z "$final" ]; then
+      if [ "$rc" = 143 ]; then final="photos-copy: FAILED $(now) rc=143 (stopped by a signal, e.g. photos-copy stop; start again to carry on)"
+      else final="photos-copy: FAILED $(now) rc=$rc (stopped before the end)"; fi
+    fi
+    echo "$final"
+    echo "$final" > "$LOGDIR/last"
+    mounted "$DST_MOUNT" && [ -d "$DST" ] && echo "$final" > "$DST/LAST-RUN"
+    rm -f "$LOCK"
+  }
+  trap 'finish $?' EXIT
+  trap 'exit 143' TERM INT HUP
+
+  echo "photos-copy: start $(now) pid=$$ bwlimit=${BWLIMIT}KB/s trial=$trial"
+  echo "source: $SRC ($FOLDERS)  copy: $DST"
+  mkdir -p "$DST" || exit 3
+
+  src_kb=0; for f in $FOLDERS; do src_kb=$((src_kb + $(du -sk "$SRC/$f" | cut -f1))); done
+  have_kb=$(du -sk "$DST" | cut -f1)
+  free_kb=$(df -k "$DST_MOUNT" | awk 'NR==2{print $4}')
+  echo "source ${src_kb} KiB, copy has ${have_kb} KiB, Orange4TB free ${free_kb} KiB"
+  if [ "$trial" = 0 ] && [ $((src_kb - have_kb + SPARE_KB)) -gt "$free_kb" ]; then
+    final="photos-copy: FAILED $(now) rc=4 (not enough room on Orange4TB: need $((src_kb - have_kb)) KiB + 20 GiB spare, free $free_kb KiB)"
+    exit 4
+  fi
+
+  # Never --delete, never --remove-source-files: WD6TB is read-only to us and
+  # the copy only grows. --partial-dir keeps a half file out of the copy's tree.
+  set -- -a --partial-dir=.rsync-partial --bwlimit="$BWLIMIT" --info=stats2,progress2 --no-human-readable
+  if [ "$trial" != 0 ]; then
+    list=$LOGDIR/trial-files.$$
+    ( cd "$SRC" && find Media -type f -size +100k | head -n "$trial" ) > "$list"
+    taskpolicy -b nice -n 10 "$RSYNC" "$@" --files-from="$list" "$SRC/" "$DST/"
+    rc=$?
+    n=$(wc -l < "$list" | tr -d ' ')
+    rm -f "$list"
+  else
+    srcs=""; for f in $FOLDERS; do srcs="$srcs $SRC/$f"; done
+    # shellcheck disable=SC2086
+    taskpolicy -b nice -n 10 "$RSYNC" "$@" $srcs "$DST/"
+    rc=$?
+    n=""
+  fi
+  if [ $rc = 0 ]; then
+    files=$(find "$DST" -type f ! -path '*/.rsync-partial/*' ! -name LAST-RUN | wc -l | tr -d ' ')
+    kb=$(du -sk "$DST" | cut -f1)
+    final="photos-copy: DONE $(now) rc=0 trial=$trial copy_files=$files copy_kib=$kb"
+  else
+    final="photos-copy: FAILED $(now) rc=$rc (rsync; see the lines above)"
+  fi
+  exit $rc
+}
+
+cmd_start() {
+  mkdir -p "$LOGDIR"
+  preflight
+  lock_held && die "a run is already going (pid $(cat "$LOCK")); see: photos-copy status"
+  log=$LOGDIR/run-$(date +%Y%m%d-%H%M%S).log
+  ln -sf "$log" "$LOGDIR/current.log"
+  nohup "$0" run "$@" </dev/null >"$log" 2>&1 &
+  echo "started pid $! log $log"
+}
+
+cmd_stop() {
+  lock_held || { echo "not running"; return 0; }
+  pid=$(cat "$LOCK")
+  pkill -TERM -P "$pid"   # rsync first; the run then writes its final line
+  kill -TERM "$pid" 2>/dev/null
+  i=0; while lock_held && [ $i -lt 30 ]; do sleep 1; i=$((i + 1)); done
+  lock_held && die "pid $pid still running after 30 s"
+  echo "stopped: $(cat "$LOGDIR/last")"
+}
+
+cmd_status() {
+  if lock_held; then echo "running: pid $(cat "$LOCK")"; else echo "not running"; fi
+  if [ -e "$LOGDIR/current.log" ]; then
+    echo "log: $(readlink "$LOGDIR/current.log")"
+    head -3 "$LOGDIR/current.log"
+    echo "progress: $(tail -c 400 "$LOGDIR/current.log" | tr '\r' '\n' | grep -v '^ *$' | tail -1)"
+  fi
+  echo "last final line: $(cat "$LOGDIR/last" 2>/dev/null || echo none)"
+}
+
+cmd_probe() {
+  n=${1:-5}
+  i=0
+  while [ $i -lt "$n" ]; do
+    h=$(curl -s -o /dev/null -m 30 -w '%{http_code} %{time_total}' http://127.0.0.1:3420/health)
+    f=$(find "$PREVIEWS" -type f -size +20k 2>/dev/null | awk 'BEGIN{srand()} rand()<0.0003' | head -1)
+    t=$(perl -MTime::HiRes=time -e '$s=time; open F,"<",$ARGV[0] or die; read F,$b,262144; printf "%.1f", (time-$s)*1000' "$f" 2>/dev/null)
+    echo "$(date +%H:%M:%S) bahay /health ${h}s, cold preview read ${t:-?} ms"
+    i=$((i + 1))
+    [ $i -lt "$n" ] && sleep 10
+  done
+}
+
+cmd_verify() {
+  preflight
+  lock_held && die "a copy is running; verify after its final line"
+  mkdir -p "$LOGDIR"
+  out=$LOGDIR/verify-$(date +%Y%m%d-%H%M%S)
+  echo "photos-copy verify: start $(now)"
+  for f in $FOLDERS; do
+    s=$(find "$SRC/$f" -type f | wc -l | tr -d ' ')
+    d=$(find "$DST/$f" -type f ! -path '*/.rsync-partial/*' | wc -l | tr -d ' ')
+    echo "$f: source $s files, copy $d files"
+  done
+  # A dry run that compares every file by MD5 over its whole content: any line
+  # out is a file missing from the copy or different in it. One stream reads
+  # both disks; nothing is written to either.
+  srcs=""; for f in $FOLDERS; do srcs="$srcs $SRC/$f"; done
+  # shellcheck disable=SC2086
+  taskpolicy -b nice -n 10 "$RSYNC" -a -n -c --checksum-choice=md5 --out-format='%i %n' $srcs "$DST/" > "$out.differ" 2> "$out.err"
+  rc=$?
+  bad=$(grep -c '^[<>ch.]f' "$out.differ")
+  if [ $rc = 0 ] && [ "$bad" = 0 ]; then
+    line="photos-copy verify: MATCH $(now) every source file has an identical copy (md5)"
+  else
+    line="photos-copy verify: DIFFER $(now) rc=$rc files_differ_or_missing=$bad (list: $out.differ)"
+  fi
+  echo "$line"; echo "$line" > "$LOGDIR/last-verify"
+  [ -d "$DST" ] && echo "$line" > "$DST/LAST-VERIFY"
+}
+
+case ${1:-} in
+  run) shift; cmd_run "$@" ;;
+  start) shift; cmd_start "$@" ;;
+  status) cmd_status ;;
+  stop) cmd_stop ;;
+  probe) shift; cmd_probe "$@" ;;
+  verify) cmd_verify ;;
+  *) sed -n '2,23p' "$0"; exit 2 ;;
+esac
