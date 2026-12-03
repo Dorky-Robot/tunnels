@@ -1,0 +1,152 @@
+#!/bin/sh
+# Is every link in the mesh post-quantum? Read-only; run from any mesh machine.
+#
+#   sh mesh/pq-matrix > pq-matrix.md
+#
+# Prints Markdown, measured live, one table per layer:
+#   1. Tailscale (WireGuard): each tailnet node's capability version from this
+#      machine's netmap (152 = 1.106.3, the first with the ML-KEM-768 hybrid
+#      handshake; a pair uses it only when both have it), and on each mesh
+#      machine its daemon version and handshake counters since tailscaled
+#      started: hybrid (ML-KEM) vs classical. Plus whether the tailnet has
+#      turned it off (cap/disable-hybrid-handshakes).
+#   2. SSH: what every mesh machine negotiates to every other one by its
+#      tailnet name (OpenSSH, or Tailscale SSH where that answers), from
+#      `ssh -v` on the machine itself.
+#   3. Cloudflare: the curve preferences each machine's cloudflared offers the
+#      edge, and what each public hostname in the fleet negotiates with a
+#      client that offers ML-KEM (OpenSSL 3.5+).
+#
+# Tailscale SSH reports every remote exit status as 0 (tailscale/tailscale#18256),
+# so nothing here trusts one: each answer is read from the output.
+set -u
+here=$(cd "$(dirname "$0")" && pwd)
+ME=$(hostname -s)
+PQ_CAP=152
+OPENSSL=${OPENSSL:-}
+for o in /opt/homebrew/opt/openssl@3/bin/openssl /usr/local/opt/openssl@3/bin/openssl; do [ -z "$OPENSSL" ] && [ -x "$o" ] && OPENSSL=$o; done
+FLEET=${TUNNELS_FLEET:-$HOME/.config/tunnels/fleet.toml}
+rows() { grep -v '^[[:space:]]*#' "$here/machines" | awk 'NF'; }
+names=$(rows | awk '{printf "%s ", $1}')
+host_of() { rows | awk -v m="$1" '$1 == m {print $2}'; }
+TS=$(command -v tailscale || echo /opt/homebrew/bin/tailscale)
+
+# on <machine> <script>: run it there (or here) under sh, print its output;
+# nothing if unreachable. Fed on stdin to `sh -s`, because the login shell
+# over ssh is zsh, where a glob that matches nothing aborts the command.
+on() {
+  if [ "$(host_of "$1")" = "$ME" ]; then printf '%s\n' "$2" | sh -s 2>/dev/null; return; fi
+  printf '%s\n' "$2" | ssh -o BatchMode=yes -o ConnectTimeout=8 "$1" 'sh -s' 2>/dev/null
+}
+
+echo "# Post-quantum matrix"
+echo
+echo "Measured $(date -u '+%Y-%m-%d %H:%M UTC') from $ME by \`mesh/pq-matrix\`. ✅ post-quantum hybrid (ML-KEM-768 + X25519), ❌ classical only, — not measured."
+
+# ---- 1. Tailscale ---------------------------------------------------------
+echo
+echo "## 1. Tailscale (WireGuard)"
+echo
+nm=$(mktemp); "$TS" debug netmap > "$nm" 2>/dev/null
+python3 -I - "$nm" "$PQ_CAP" <<'EOF'
+import json, sys
+d = json.load(open(sys.argv[1])); pq = int(sys.argv[2])
+caps = [c for c in (d.get("AllCaps") or []) if "hybrid" in c]
+self_cap = (d.get("SelfNode") or {}).get("CapMap") or {}
+off = caps + [c for c in self_cap if "disable-hybrid" in c]
+print("Tailnet kill switch `cap/disable-hybrid-handshakes`: " + ("**SET: hybrid handshakes are off** " + ", ".join(off) if off else "not set ✅"))
+print()
+print("| node | OS | online | capability version | ML-KEM handshake |")
+print("|---|---|---|---|---|")
+nodes = [d["SelfNode"]] + (d.get("Peers") or [])
+for n in nodes:
+    h = n.get("Hostinfo") or {}
+    name = n.get("ComputedName") or n["Name"].split(".")[0]
+    cap = n.get("Cap")
+    me = n is d["SelfNode"]
+    ok = "this machine (see below)" if me else ("✅" if cap and cap >= pq else "❌ needs 1.106.3+")
+    print(f"| {name} | {h.get('OS','')} | {'yes' if me or n.get('Online') else 'no'} | {cap if cap is not None else '—'} | {ok} |")
+EOF
+rm -f "$nm"
+echo
+echo "Handshakes completed since each machine's tailscaled started (from \`tailscale debug metrics\`):"
+echo
+echo "| machine | tailscaled | hybrid (ML-KEM) | classical | verdict |"
+echo "|---|---|---|---|---|"
+for m in $names; do
+  r=$(on "$m" 'export PATH=/opt/homebrew/bin:/usr/local/bin:$PATH
+    printf "v=%s\n" "$(tailscale version --json --daemon 2>/dev/null | sed -n "s/.*\"daemonLong\": \"\([0-9.]*\).*/\1/p")"
+    tailscale debug metrics 2>/dev/null | grep -E "^wireguard_handshake_(hybrid_)?(initiator|responder)_completed "')
+  if [ -z "$r" ]; then echo "| $m | unreachable | — | — | — |"; continue; fi
+  v=$(echo "$r" | sed -n 's/^v=//p')
+  hy=$(echo "$r" | awk '/^wireguard_handshake_hybrid_/ {s+=$2} END {print s+0}')
+  cl=$(echo "$r" | awk '/^wireguard_handshake_(initiator|responder)_completed / {s+=$2} END {print s+0}')
+  if [ "$hy" -gt 0 ] && [ "$cl" -eq 0 ]; then verdict="✅ every handshake ML-KEM"
+  elif [ "$hy" -gt 0 ]; then verdict="⚠️ mixed: some peers still classical"
+  else verdict="❌ classical"; fi
+  echo "| $m | ${v:-?} | $hy | $cl | $verdict |"
+done
+
+# ---- 2. SSH -------------------------------------------------------------------
+echo
+echo "## 2. SSH key exchange, by tailnet name (row = from, column = to)"
+echo
+printf '| from \\ to |'; for t in $names; do printf ' %s |' "$t"; done; echo
+printf '|---|'; for t in $names; do printf '%s' '---|'; done; echo
+for f in $names; do
+  printf '| %s |' "$f"
+  r=$(on "$f" "for t in $names; do printf '%s ' \$t; ssh -v -o BatchMode=yes -o ConnectTimeout=8 \$t true 2>&1 </dev/null | sed -n 's/.*kex: algorithm: //p' | head -1; echo; done")
+  for t in $names; do
+    if [ "$f" = "$t" ]; then printf ' · |'; continue; fi
+    k=$(echo "$r" | awk -v t="$t" '$1 == t {print $2}')
+    case "$k" in
+      mlkem*|sntrup*) printf ' ✅ %s |' "${k%%-*}" ;;
+      "") printf ' — |' ;;
+      *) printf ' ❌ %s |' "$k" ;;
+    esac
+  done; echo
+done
+echo
+echo "What each machine runs: $(for m in $names; do v=$(on "$m" 'ssh -V 2>&1 | cut -d, -f1'); printf '%s %s; ' "$m" "${v:-unreachable}"; done)"
+
+# ---- 3. Cloudflare ---------------------------------------------------------------
+echo
+echo "## 3. Cloudflare"
+echo
+echo "Each loaded tunnel job's latest connection, from its own log: the key exchange it offers the edge first, and the transport."
+echo
+echo "| machine | cloudflared | tunnel jobs | ML-KEM offered first | each job: first group, transport |"
+echo "|---|---|---|---|---|"
+for m in $names; do
+  r=$(on "$m" 'export PATH=/opt/homebrew/bin:/usr/local/bin:$PATH
+    printf "v=%s\n" "$(cloudflared --version 2>/dev/null | cut -d" " -f3)"
+    loaded=$(launchctl list 2>/dev/null | awk "{print \$3}" | grep "^com.cloudflare.cloudflared")
+    for l in $loaded; do
+      f=$HOME/Library/Logs/tunnels/$l.err.log
+      c=$(grep -h "curve preferences" "$f" 2>/dev/null | tail -1 | sed "s/.*preferences: \[\([^] ]*\).*/\1/")
+      p=$(grep -h "Registered tunnel connection" "$f" 2>/dev/null | tail -1 | sed -n "s/.*protocol=\([a-z0-9]*\).*/\1/p")
+      echo "job ${l#com.cloudflare.cloudflared-} ${c:-?} ${p:-?}"
+    done')
+  if [ -z "$r" ]; then echo "| $m | unreachable | — | — | — |"; continue; fi
+  v=$(echo "$r" | sed -n 's/^v=//p')
+  n=$(echo "$r" | grep -c '^job ')
+  pq=$(echo "$r" | awk '/^job / && $3 == "X25519MLKEM768"' | wc -l | tr -d ' ')
+  jobs=$(echo "$r" | awk '/^job / {printf "%s%s: %s, %s", s, $2, $3, $4; s="; "}')
+  if [ "$n" = 0 ]; then mark="— (no tunnel job loaded here)"
+  elif [ "$pq" = "$n" ]; then mark="✅ $pq of $n"
+  else mark="❌ $pq of $n"; fi
+  echo "| $m | ${v:-none} | $n | $mark | $jobs |"
+done
+echo
+if [ -n "$OPENSSL" ] && [ -f "$FLEET" ]; then
+  echo "Public hostnames (\`$FLEET\` routes), TLS 1.3 group negotiated with a client offering X25519MLKEM768 then X25519:"
+  echo
+  echo "| hostname | group |"
+  echo "|---|---|"
+  awk '/^\[\[routes\]\]/ {r=1; next} /^\[/ {r=0} r && /^host *=/ {gsub(/"/, "", $3); print $3}' "$FLEET" | sort -u | while read -r h; do
+    g=$(echo | perl -e 'alarm 12; exec @ARGV' "$OPENSSL" s_client -connect "$h:443" -servername "$h" -groups X25519MLKEM768:X25519 2>&1 | sed -n 's/.*Negotiated TLS1.3 group: //p' | head -1)
+    case "$g" in X25519MLKEM768) echo "| $h | ✅ $g |" ;; "") echo "| $h | — no answer |" ;; *) echo "| $h | ❌ $g |" ;; esac
+  done
+else
+  echo "Public hostnames: not measured (needs OpenSSL 3.5+ and the fleet file here)."
+fi
