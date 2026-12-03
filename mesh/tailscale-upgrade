@@ -1,0 +1,101 @@
+#!/bin/sh
+# Upgrade Tailscale on mesh machines and restart tailscaled, one at a time, in
+# a terminal you sit at (sudo asks each machine's password; doug-mini's is
+# Doug's).
+#
+#   sh mesh/tailscale-upgrade                    every machine, in the order below
+#   sh mesh/tailscale-upgrade mac2019 mac2024    just these
+#
+# Why the care. Restarting tailscaled cuts every tailnet connection to that
+# machine, the Tailscale SSH session you came in on included, so each machine
+# is reached by its LAN name (`<name>-lan`) or, failing that, its tunnel
+# (`cloudflare-<name>`): plain sshd, never the tailnet. The restart is one
+# `launchctl kickstart -k` (never bootout + bootstrap).
+#
+# After the 11-10 upgrade, dr1 showed "Allow tailscaled to find devices on
+# local networks" at a screen nobody sat at, and ssh-started processes there
+# and on dr2 could not list their external drives until Felix clicked Allow
+# (state/machines.md, resolved 11-13). So after each restart this lists every
+# external volume with a 20 s limit and says so loudly if one hangs: then
+# `desktop <name>` and answer the prompt before going on.
+#
+# Old versions stay installed (HOMEBREW_NO_INSTALL_CLEANUP). To go back on one
+# machine, it prints the two lines.
+#
+# 1.106.3 (2026-12-02) is the first with the ML-KEM-768 hybrid WireGuard
+# handshake; a pair of peers uses it only once both run it.
+set -u
+here=$(cd "$(dirname "$0")" && pwd)
+WANT=${WANT:-1.106.3}
+ORDER="mac2019 mac2024 mini dorkyrobot3 dorkyrobot2 dorkyrobot1 doug-mini sara"
+ME=$(hostname -s)
+rows() { grep -v '^[[:space:]]*#' "$here/machines" | awk 'NF'; }
+host_of() { rows | awk -v m="$1" '$1 == m {print $2}'; }
+[ $# -gt 0 ] || set -- $ORDER
+for m in "$@"; do [ -n "$(host_of "$m")" ] || { echo "tailscale-upgrade: not in mesh/machines: $m" >&2; exit 2; }; done
+[ -t 0 ] || { echo "tailscale-upgrade: run it in a terminal; sudo asks for passwords" >&2; exit 2; }
+
+# what runs on the far side (or here): upgrade, restart, prove
+REMOTE=$(cat <<'EOS'
+set -u
+WANT=$1
+export PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+export HOMEBREW_NO_INSTALL_CLEANUP=1 HOMEBREW_NO_ENV_HINTS=1
+daemon() { tailscale version --json --daemon 2>/dev/null | sed -n 's/.*"daemonLong": "\([0-9.]*\).*/\1/p'; }
+before=$(daemon); prefix=$(brew --prefix)
+echo "· daemon now ${before:-unknown}"
+if [ "$before" = "$WANT" ]; then echo "· already $WANT"; echo "RESULT ok $WANT"; exit 0; fi
+if [ ! -d "$prefix/Cellar/tailscale/$WANT" ]; then
+  echo "· brew upgrade tailscale"; brew upgrade tailscale >/tmp/tailscale-upgrade.brew.log 2>&1 || { tail -5 /tmp/tailscale-upgrade.brew.log; echo "RESULT fail brew"; exit 1; }
+fi
+[ "$(readlink "$prefix/opt/tailscale")" = "../Cellar/tailscale/$WANT" ] || { echo "· opt/tailscale is $(readlink "$prefix/opt/tailscale"), not $WANT"; echo "RESULT fail link"; exit 1; }
+echo "· sudo launchctl kickstart -k system/sh.brew.tailscale"
+sudo launchctl kickstart -k system/sh.brew.tailscale || { echo "RESULT fail kickstart"; exit 1; }
+i=0; while [ $i -lt 30 ]; do sleep 2; i=$((i+1)); [ "$(daemon)" = "$WANT" ] && tailscale status --self --peers=false >/dev/null 2>&1 && break; done
+after=$(daemon)
+[ "$after" = "$WANT" ] || { echo "· daemon is ${after:-not answering} after 60 s"; echo "RESULT fail restart"; exit 1; }
+echo "· daemon $after, $(tailscale status --self --peers=false 2>/dev/null | awk 'NR==1{print $1, $2}')"
+bad=
+vols=$(mount | sed -n 's|^/dev/[^ ]* on \(/Volumes/.*\) ([^(]*)$|\1|p' | grep -v -x -e /Volumes/Recovery -e '/Volumes/Macintosh HD')
+while IFS= read -r v; do
+  [ -n "$v" ] || continue
+  if perl -e 'alarm 20; exec @ARGV' ls "$v" >/dev/null 2>&1; then echo "· reads $v"; else echo "· !! cannot list $v within 20 s"; bad="$bad $v"; fi
+done <<VOLS
+$vols
+VOLS
+if [ -n "$bad" ]; then
+  echo "· !! look at this machine's screen for a waiting prompt (desktop $(hostname -s)) before going on"
+  echo "RESULT warn drives$bad"; exit 0
+fi
+echo "RESULT ok $after"
+EOS
+)
+
+summary=
+for m in "$@"; do
+  host=$(host_of "$m")
+  printf '\n━━ %s (%s) ━━\n' "$m" "$host"
+  if [ "$host" = "$ME" ]; then
+    out=$(sh -c "$REMOTE" sh "$WANT" 2>&1 | tee /dev/tty)
+  else
+    path=
+    for p in "$m-lan" "cloudflare-$m"; do
+      [ "$(ssh -o BatchMode=yes -o ConnectTimeout=8 "$p" 'echo reach' 2>/dev/null | tail -1)" = reach ] && { path=$p; break; }
+    done
+    [ -n "$path" ] || { echo "· no LAN or tunnel path answers; not touching it over the tailnet"; summary="$summary\n$m|skipped|unreachable off the tailnet"; continue; }
+    echo "· by $path"
+    printf '%s\n' "$REMOTE" | ssh -o BatchMode=yes "$path" 'cat > /tmp/tailscale-upgrade.sh' \
+      || { summary="$summary\n$m|failed|could not copy the script"; continue; }
+    out=$(ssh -t "$path" "sh /tmp/tailscale-upgrade.sh $WANT; rm -f /tmp/tailscale-upgrade.sh" 2>&1 | tee /dev/tty)
+  fi
+  res=$(printf '%s\n' "$out" | tr -d '\r' | sed -n 's/^RESULT //p' | tail -1)
+  case "$res" in
+    ok*)   summary="$summary\n$m|ok|${res#ok }" ;;
+    warn*) summary="$summary\n$m|CHECK SCREEN|${res#warn }" ;;
+    *)     summary="$summary\n$m|failed|${res:-no result line (the session died?)}"
+           echo "· to go back here: ln -sfn ../Cellar/tailscale/<old> \$(brew --prefix)/opt/tailscale && sudo launchctl kickstart -k system/sh.brew.tailscale" ;;
+  esac
+  case "$res" in ok*) ;; *) printf '· stop here? [y/N] '; read -r a; [ "$a" = y ] && break ;; esac
+done
+printf '\n━━ summary ━━\n'
+printf '%b\n' "$summary" | awk -F'|' 'NF { printf "  %-12s %-13s %s\n", $1, $2, $3 }'
