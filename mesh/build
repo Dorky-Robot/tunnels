@@ -118,6 +118,18 @@ awk -v tf="$T" '
       printf "Host cloudflare-%s\n  HostName %s\n  User %s\n  ProxyCommand /usr/bin/env PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin cloudflared access ssh --hostname %%h\n  IdentityFile ~/.ssh/id_mesh_ed25519\n  IdentitiesOnly yes\n  UserKnownHostsFile ~/.ssh/config.d/mesh_known_hosts ~/.ssh/known_hosts\n", name, tunnel, user
     note = ""
   }' "$M" | sed '1{/^$/d;}' >> "$out/mesh.conf"
+cat >> "$out/mesh.conf" <<'PQ'
+
+
+# ── every host: post-quantum key exchange first ──
+# macOS ships /etc/ssh/crypto/apple.conf with `KexAlgorithms ^ecdh-sha2-nistp256`,
+# which puts classical P-256 ahead of ML-KEM, so every Mac-to-Mac ssh used it
+# (measured 2026-12-03, all four boxes) though both ends speak ML-KEM. Our own
+# config is read before the system's, so this order wins. OpenSSH and Tailscale
+# SSH both answer mlkem768x25519; the classical ones stay last for anything else.
+Host *
+  KexAlgorithms mlkem768x25519-sha256,sntrup761x25519-sha512,sntrup761x25519-sha512@openssh.com,curve25519-sha256,curve25519-sha256@libssh.org,ecdh-sha2-nistp256
+PQ
 
 # ---- mesh_known_hosts and authorized_keys --------------------------------
 : > "$out/mesh_known_hosts"
