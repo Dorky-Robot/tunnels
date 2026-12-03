@@ -46,7 +46,12 @@ before=$(daemon); prefix=$(brew --prefix)
 echo "· daemon now ${before:-unknown}"
 if [ "$before" = "$WANT" ]; then echo "· already $WANT"; echo "RESULT ok $WANT"; exit 0; fi
 if [ ! -d "$prefix/Cellar/tailscale/$WANT" ]; then
-  echo "· brew upgrade tailscale"; brew upgrade tailscale >/tmp/tailscale-upgrade.brew.log 2>&1 || { tail -5 /tmp/tailscale-upgrade.brew.log; echo "RESULT fail brew"; exit 1; }
+  # brew's status is not the answer: on the mini (12-03) tailscale poured and
+  # linked, then brew failed rebuilding an unrelated dependent (pkgconf, "Command
+  # Line Tools are too outdated") and exited 1. Whether the keg is there decides.
+  echo "· brew upgrade tailscale"; brew upgrade tailscale >/tmp/tailscale-upgrade.brew.log 2>&1 \
+    || echo "· brew exited non-zero (log: /tmp/tailscale-upgrade.brew.log); checking whether tailscale $WANT got in anyway"
+  [ -d "$prefix/Cellar/tailscale/$WANT" ] || { tail -5 /tmp/tailscale-upgrade.brew.log; echo "RESULT fail brew"; exit 1; }
 fi
 [ "$(readlink "$prefix/opt/tailscale")" = "../Cellar/tailscale/$WANT" ] || { echo "· opt/tailscale is $(readlink "$prefix/opt/tailscale"), not $WANT"; echo "RESULT fail link"; exit 1; }
 echo "· sudo launchctl kickstart -k system/sh.brew.tailscale"
