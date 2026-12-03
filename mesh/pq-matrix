@@ -69,23 +69,38 @@ for n in nodes:
 EOF
 rm -f "$nm"
 echo
-echo "Handshakes completed since each machine's tailscaled started (from \`tailscale debug metrics\`):"
-echo
-echo "| machine | tailscaled | hybrid (ML-KEM) | classical | verdict |"
-echo "|---|---|---|---|---|"
-for m in $names; do
-  r=$(on "$m" 'export PATH=/opt/homebrew/bin:/usr/local/bin:$PATH
+# Counters add up since tailscaled started, which takes in handshakes made
+# while a peer was still on an old version; they never fall back to 0. So the
+# verdict is the change over a window longer than WireGuard's 2-minute rekey:
+# a new classical handshake in it means a live peer that still is classical.
+WINDOW=${PQ_WINDOW:-150}
+counters() {  # counters <machine> -> "<version> <hybrid> <classical>", nothing if unreachable
+  r=$(on "$1" 'export PATH=/opt/homebrew/bin:/usr/local/bin:$PATH
     printf "v=%s\n" "$(tailscale version --json --daemon 2>/dev/null | sed -n "s/.*\"daemonLong\": \"\([0-9.]*\).*/\1/p")"
     tailscale debug metrics 2>/dev/null | grep -E "^wireguard_handshake_(hybrid_)?(initiator|responder)_completed "')
-  if [ -z "$r" ]; then echo "| $m | unreachable | — | — | — |"; continue; fi
-  v=$(echo "$r" | sed -n 's/^v=//p')
-  hy=$(echo "$r" | awk '/^wireguard_handshake_hybrid_/ {s+=$2} END {print s+0}')
-  cl=$(echo "$r" | awk '/^wireguard_handshake_(initiator|responder)_completed / {s+=$2} END {print s+0}')
-  if [ "$hy" -gt 0 ] && [ "$cl" -eq 0 ]; then verdict="✅ every handshake ML-KEM"
-  elif [ "$hy" -gt 0 ]; then verdict="⚠️ mixed: some peers still classical"
+  [ -n "$r" ] || return 0
+  printf '%s %s %s\n' "$(echo "$r" | sed -n 's/^v=//p')" \
+    "$(echo "$r" | awk '/^wireguard_handshake_hybrid_/ {s+=$2} END {print s+0}')" \
+    "$(echo "$r" | awk '/^wireguard_handshake_(initiator|responder)_completed / {s+=$2} END {print s+0}')"
+}
+snap1=$(mktemp); for m in $names; do echo "$m $(counters "$m")" >> "$snap1"; done
+sleep "$WINDOW"
+echo "Handshakes completed (\`tailscale debug metrics\`): since each machine's tailscaled started, and in a ${WINDOW} s window (WireGuard rekeys every 2 minutes while traffic flows):"
+echo
+echo "| machine | tailscaled | since start: hybrid / classical | last ${WINDOW} s: hybrid / classical | verdict |"
+echo "|---|---|---|---|---|"
+for m in $names; do
+  set -- $(counters "$m"); v=${1:-}; hy=${2:-}; cl=${3:-}
+  set -- $(awk -v m="$m" '$1 == m {print $3, $4}' "$snap1"); hy0=${1:-}; cl0=${2:-}
+  if [ -z "$v" ] || [ -z "$hy0" ]; then echo "| $m | unreachable | — | — | — |"; continue; fi
+  dh=$((hy - hy0)); dc=$((cl - cl0))
+  if [ "$dc" -gt 0 ]; then verdict="❌ $dc classical in the window: a live peer is not post-quantum"
+  elif [ "$dh" -gt 0 ]; then verdict="✅ every new handshake ML-KEM"
+  elif [ "$hy" -gt 0 ]; then verdict="✅ ML-KEM (no rekey in the window)"
   else verdict="❌ classical"; fi
-  echo "| $m | ${v:-?} | $hy | $cl | $verdict |"
+  echo "| $m | $v | $hy / $cl | $dh / $dc | $verdict |"
 done
+rm -f "$snap1"
 
 # ---- 2. SSH -------------------------------------------------------------------
 echo
