@@ -1,0 +1,138 @@
+#!/bin/sh
+# drive-check: can each box's external drives be read, from a Tailscale SSH
+# login and from sshd? Read-only; upgrades nothing, restarts nothing.
+#
+#   sh mesh/drive-check                       every box of ours (not doug-mini, not sara)
+#   sh mesh/drive-check dorkyrobot1 mini      just these (names from mesh/machines)
+#   sh mesh/drive-check --rehearse tailnet dorkyrobot1
+#                                             prove the check: on that path, read a
+#                                             fifo in place of each drive (a real
+#                                             open() that never returns)
+#
+# Run it after any Tailscale upgrade (mesh/tailscale-upgrade runs it per box)
+# and whenever a job that reads a drive goes quiet.
+#
+# Why. Twice an upgrade of Tailscale took drive reads away from Tailscale SSH
+# logins without a word: 11-10 (1.104.5, dr1 and dr2) and 12-03 (1.106.3, dr1:
+# the release backup, the mini's log backup and diwa's snapshot to Orange4TB
+# all hung from 12-03 16:36Z to 12-08, when Felix answered at dr1's screen).
+# macOS holds the open() of the drive for a privacy answer nobody gives; sshd's
+# logins already have it, so they read at once. A stat of the mount answers
+# either way, so this reads the folder (ls -f), each in a child it waits on for
+# at most DRIVE_CHECK_SECS (8) and then leaves: a read stuck in that check does
+# not end for a signal, so nothing waits on it.
+#
+# Paths: "tailnet" is ssh <name> (Tailscale SSH where it is on; the line says
+# which login answered: /usr/bin/login is Tailscale SSH, sshd-session is sshd),
+# "sshd" is <name>-lan, else cloudflare-<name>. Neither exit status is trusted
+# (Tailscale SSH on macOS returns 0 for everything): the far side prints its
+# answers and the lines decide.
+#
+# Not read: the Studio's Sara and Felix drives (dorkyrobot3). A new program
+# reading them from a shell can put a privacy dialog on the Studio's screen
+# that holds every later request, and Alex's two jobs read them (state/projects/
+# alex.md, 11-24). User-mounted disk images and Recovery are left out too.
+#
+# Exit: 0 every drive read on every path; 1 something to look at; 2 usage.
+set -u
+here=$(cd "$(dirname "$0")" && pwd)
+SECS=${DRIVE_CHECK_SECS:-8}
+SKIP=${DRIVE_CHECK_SKIP:-"dorkyrobot3:/Volumes/Sara dorkyrobot3:/Volumes/Felix"}
+NOT_OURS="doug-mini sara"
+rehearse=
+if [ "${1:-}" = --rehearse ]; then
+  case ${2:-} in tailnet|sshd) rehearse=$2; shift 2 ;; *) echo "drive-check: --rehearse tailnet|sshd <box>" >&2; exit 2 ;; esac
+fi
+rows() { grep -v '^[[:space:]]*#' "$here/machines" | awk 'NF'; }
+known() { rows | awk -v m="$1" '$1 == m {f=1} END {exit !f}'; }
+if [ $# -eq 0 ]; then
+  set -- $(rows | awk -v no=" $NOT_OURS " 'index(no, " " $1 " ") == 0 {print $1}')
+fi
+for m in "$@"; do known "$m" || { echo "drive-check: not in mesh/machines: $m" >&2; exit 2; }; done
+
+# what runs on the far side: $1 seconds, $2 "hang" to read a fifo instead,
+# then the paths to skip. Prints LOGIN, one DRIVE line per drive, END.
+PROBE=$(cat <<'EOS'
+secs=$1; hang=$2; shift 2
+PATH=/sbin:/usr/sbin:/usr/bin:/bin
+echo "LOGIN $(ps -o comm= -p $PPID | sed 's/:.*//')"
+fifo=
+if [ "$hang" = hang ]; then fifo=${TMPDIR:-/tmp}/drive-check-rehearse.$$; rm -f "$fifo"; mkfifo "$fifo"; fi
+mount | sed -n 's|^/dev/[^ ]* on \(/Volumes/.*\) (\([^()]*\))$|\1	\2|p' | while IFS='	' read -r v opts; do
+  case "$opts" in (*nobrowse*|*"mounted by"*) continue ;; esac
+  skip=; for s in "$@"; do [ "$s" = "$v" ] && skip=1; done
+  [ -n "$skip" ] && { echo "DRIVE $v skipped"; continue; }
+  if [ -n "$fifo" ]; then cat "$fifo" >/dev/null 2>&1 & else ls -f "$v" >/dev/null 2>&1 & fi
+  p=$!; t=0; st=hang
+  while [ $t -lt $((secs * 4)) ]; do
+    kill -0 $p 2>/dev/null || { wait $p; rc=$?; [ $rc = 0 ] && st=ok || st="error$rc"; break; }
+    sleep 0.25; t=$((t + 1))
+  done
+  if [ $st = hang ]; then
+    kill -9 $p 2>/dev/null; sleep 0.5
+    if kill -0 $p 2>/dev/null; then echo "DRIVE $v hang ${secs}s, left stuck pid $p"; else echo "DRIVE $v hang ${secs}s"; fi
+  else echo "DRIVE $v $st $((t * 250))ms"; fi
+done
+[ -n "$fifo" ] && rm -f "$fifo"
+echo END
+EOS
+)
+
+# $1 ssh name, $2 box: the probe's lines, or nothing if the path did not answer
+probe() {
+  skips=$(for s in $SKIP; do case $s in ("$2":*) printf ' %s' "'${s#*:}'" ;; esac; done)
+  hang=no
+  case "$rehearse:$1" in tailnet:"$2") hang=hang ;; sshd:"$2"-lan|sshd:cloudflare-"$2") hang=hang ;; esac
+  printf '%s\n' "$PROBE" | perl -e 'alarm shift; exec @ARGV' $((SECS * 8 + 30)) \
+    ssh -o BatchMode=yes -o ConnectTimeout=10 "$1" "sh -s $SECS $hang$skips" 2>/dev/null | tr -d '\r'
+}
+
+status=0
+summary=
+for m in "$@"; do
+  printf '\n━━ %s ━━\n' "$m"
+  t=$(probe "$m" "$m")
+  s=; via=
+  for p in "$m-lan" "cloudflare-$m"; do
+    s=$(probe "$p" "$m"); via=$p
+    printf '%s\n' "$s" | grep -q '^END$' && break
+  done
+  tl=$(printf '%s\n' "$t" | sed -n 's/^LOGIN //p'); sl=$(printf '%s\n' "$s" | sed -n 's/^LOGIN //p')
+  echo "· tailnet ($m): ${tl:-no answer}"
+  echo "· sshd ($via): ${sl:-no answer}"
+  vols=$( { printf '%s\n' "$t"; printf '%s\n' "$s"; } | sed -n -E 's/^DRIVE (.*) (ok|hang|error[0-9]*|skipped)( .*)?$/\1/p' | sort -u)
+  [ -n "$vols" ] || { echo "· no external drives seen"; summary="$summary\n$m|no drives|${tl:-none}|${sl:-none}"; continue; }
+  printf '%s\n' "$vols" | while IFS= read -r v; do
+    a=$(printf '%s\n' "$t" | grep -F "DRIVE $v " | head -1 | sed "s|^DRIVE $v ||"); b=$(printf '%s\n' "$s" | grep -F "DRIVE $v " | head -1 | sed "s|^DRIVE $v ||")
+    echo "  $v  tailnet: ${a:-no answer}  ·  sshd: ${b:-no answer}"
+  done
+  # the verdict per box: what answered, and what to do
+  th=$(printf '%s\n' "$t" | grep -c -E '^DRIVE .* (hang|error)')
+  sh_=$(printf '%s\n' "$s" | grep -c -E '^DRIVE .* (hang|error)')
+  tok=$(printf '%s\n' "$t" | grep -c '^END$'); sok=$(printf '%s\n' "$s" | grep -c '^END$')
+  if [ "$tok" = 1 ] && [ "$sok" = 1 ] && [ "$th" = 0 ] && [ "$sh_" = 0 ]; then
+    verdict=ok
+  elif [ "$sok" = 1 ] && [ "$sh_" = 0 ] && { [ "$th" != 0 ] || [ "$tok" = 0 ]; }; then
+    verdict="CHECK SCREEN"; status=1
+    case "$tl" in /usr/bin/login*) ;; *) [ "$tok" = 0 ] && verdict="tailnet path did not answer" ;; esac
+    if [ "$verdict" = "CHECK SCREEN" ]; then
+      echo "· !! CHECK SCREEN $m: the Tailscale SSH login cannot read these drives, sshd can."
+      echo "     At $m's screen (desktop $m), answer the privacy prompt waiting there with Allow"
+      echo "     (after the 11-10 upgrade it was \"Allow tailscaled to find devices on local networks\""
+      echo "     and \"… would like to access files on a removable volume\"; how/remote-access.md)."
+      echo "     Until then: jobs reach this box's drives by sshd ($m-lan), never the tailnet name."
+    fi
+  elif [ "$sh_" != 0 ] && [ "$th" != 0 ]; then
+    verdict="NO LOGIN READS"; status=1
+    echo "· !! $m: neither login reads a drive here: the drive, its cable or macOS itself."
+    echo "     Restart nothing; look at $m's screen and the drive (state/storage.md)."
+  else
+    verdict="look"; status=1
+    echo "· !! $m: sshd did not answer or could not read: see the lines above"
+  fi
+  summary="$summary\n$m|$verdict|${tl:-none}|${sl:-none}"
+done
+printf '\n━━ summary ━━\n'
+printf '%b\n' "$summary" | awk -F'|' 'NF { printf "  %-12s %-28s tailnet %-15s sshd %s\n", $1, $2, $3, $4 }'
+[ -n "$rehearse" ] && echo "  (a rehearsal: the $rehearse path read a fifo in place of each drive)"
+exit $status
