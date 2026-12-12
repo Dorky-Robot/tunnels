@@ -101,7 +101,7 @@ for m in "$@"; do
   echo "· tailnet ($m): ${tl:-no answer}"
   echo "· sshd ($via): ${sl:-no answer}"
   vols=$( { printf '%s\n' "$t"; printf '%s\n' "$s"; } | sed -n -E 's/^DRIVE (.*) (ok|hang|error[0-9]*|skipped)( .*)?$/\1/p' | sort -u)
-  [ -n "$vols" ] || { echo "· no external drives seen"; summary="$summary\n$m|no drives|${tl:-none}|${sl:-none}"; continue; }
+  [ -n "$vols" ] || { echo "· no external drives seen"; echo "· verdict: no drives"; summary="$summary\n$m|no drives|${tl:-none}|${sl:-none}"; continue; }
   printf '%s\n' "$vols" | while IFS= read -r v; do
     a=$(printf '%s\n' "$t" | grep -F "DRIVE $v " | head -1 | sed "s|^DRIVE $v ||"); b=$(printf '%s\n' "$s" | grep -F "DRIVE $v " | head -1 | sed "s|^DRIVE $v ||")
     echo "  $v  tailnet: ${a:-no answer}  ·  sshd: ${b:-no answer}"
@@ -130,6 +130,7 @@ for m in "$@"; do
     verdict="look"; status=1
     echo "· !! $m: sshd did not answer or could not read: see the lines above"
   fi
+  echo "· verdict: $verdict"
   summary="$summary\n$m|$verdict|${tl:-none}|${sl:-none}"
 done
 printf '\n━━ summary ━━\n'
