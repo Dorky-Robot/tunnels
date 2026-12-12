@@ -18,8 +18,13 @@
 # line is also kept in ~/Library/Logs/photos-copy/last and beside the copy in
 # /Volumes/Orange4TB/photos/LAST-RUN, so a stopped refresh shows as an old date.
 #
-# Start it over the tailnet path (Tailscale SSH): a process started there can
-# read WD6TB; a launchd job cannot (macOS privacy), see state/projects/bahay.md.
+# Start it over sshd: `ssh dorkyrobot1-lan photos-copy start`. A launchd job
+# cannot read WD6TB (macOS privacy, state/projects/bahay.md), and a Tailscale
+# SSH login loses the drives after a Tailscale upgrade until someone answers at
+# dr1's screen (12-03 to 12-08; a verify then sat 32 min at no CPU). So before
+# anything else every command reads both drives' folders, each bounded to
+# PHOTOS_COPY_READ_SECS (15), and refuses naming the drive and this login when
+# one does not answer; sh mesh/drive-check dorkyrobot1 says which logins can.
 set -u
 
 SRC=/Volumes/WD6TB
@@ -39,10 +44,34 @@ die() { echo "photos-copy: $*" >&2; exit 2; }
 
 mounted() { [ "$(df -P "$1" 2>/dev/null | awk 'NR==2{print $6}')" = "$1" ]; }
 
+# does a folder read of $1 answer within the bound? A read stuck in macOS's
+# privacy check ignores signals, so it is left behind, never waited on.
+answers() {
+  ls -f "$1" >/dev/null 2>&1 & _p=$!
+  _t=0; _n=$(( ${PHOTOS_COPY_READ_SECS:-15} * 4 ))
+  while [ $_t -lt $_n ]; do kill -0 $_p 2>/dev/null || { wait $_p; return $?; }; sleep 0.25; _t=$((_t + 1)); done
+  kill -9 $_p 2>/dev/null
+  return 124
+}
+# which login this runs under: the first of Tailscale SSH's /usr/bin/login,
+# sshd-session or launchd up the parent chain
+login() {
+  _q=$$
+  while [ -n "$_q" ] && [ "$_q" -gt 1 ]; do
+    _c=$(ps -o comm= -p "$_q" 2>/dev/null | sed 's/:.*//')
+    case $_c in /usr/bin/login) echo "Tailscale SSH"; return ;; sshd-session*|*/sshd*) echo sshd; return ;; esac
+    _q=$(ps -o ppid= -p "$_q" 2>/dev/null | tr -d ' ')
+  done
+  echo launchd
+}
+
 preflight() {
   [ -x "$RSYNC" ] || die "no $RSYNC"
   mounted "$SRC_MOUNT" || die "$SRC_MOUNT is not mounted"
   mounted "$DST_MOUNT" || die "$DST_MOUNT is not mounted (refusing to fill the boot disk)"
+  for d in "$SRC_MOUNT" "$DST_MOUNT"; do
+    answers "$d" || die "$d did not answer a folder read within ${PHOTOS_COPY_READ_SECS:-15} s from this login ($(login)); start it over sshd (ssh dorkyrobot1-lan) and see: sh mesh/drive-check dorkyrobot1"
+  done
   [ "$(stat -f %d "$SRC_MOUNT")" != "$(stat -f %d "$DST_MOUNT")" ] || die "source and copy on one device"
   for f in $FOLDERS; do [ -d "$SRC/$f" ] || die "no $SRC/$f"; done
 }
