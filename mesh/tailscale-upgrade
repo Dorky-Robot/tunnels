@@ -12,13 +12,14 @@
 # (`cloudflare-<name>`): plain sshd, never the tailnet. The restart is one
 # `launchctl kickstart -k` (never bootout + bootstrap).
 #
-# After the 11-10 upgrade, dr1 showed "Allow tailscaled to find devices on
-# local networks" at a screen nobody sat at, and ssh-started processes there
-# and on dr2 could not list their external drives until Felix clicked Allow
-# (state/machines.md, resolved 11-13). So after each restart this lists every
-# external volume with a 20 s limit and says so loudly if one hangs: then
-# `desktop <name>` and answer the prompt before going on.
-#
+# Drives. After the 11-10 and 12-03 upgrades, external drives on dr1 (and on
+# 11-10 dr2) could not be read from a Tailscale SSH login until someone
+# answered at the box's screen; sshd read them throughout. This script's own
+# session is sshd, so after each restart it runs mesh/drive-check for that box,
+# which reads every drive from both logins (bounded) and says CHECK SCREEN when
+# only the Tailscale SSH login hangs. The restart's result and the drives' are
+# two columns of the summary.
+
 # Old versions stay installed (HOMEBREW_NO_INSTALL_CLEANUP). To go back on one
 # machine, it prints the two lines.
 #
@@ -60,18 +61,6 @@ i=0; while [ $i -lt 30 ]; do sleep 2; i=$((i+1)); [ "$(daemon)" = "$WANT" ] && t
 after=$(daemon)
 [ "$after" = "$WANT" ] || { echo "· daemon is ${after:-not answering} after 60 s"; echo "RESULT fail restart"; exit 1; }
 echo "· daemon $after, $(tailscale status --self --peers=false 2>/dev/null | awk 'NR==1{print $1, $2}')"
-bad=
-vols=$(mount | sed -n 's|^/dev/[^ ]* on \(/Volumes/.*\) ([^(]*)$|\1|p' | grep -v -x -e /Volumes/Recovery -e '/Volumes/Macintosh HD')
-while IFS= read -r v; do
-  [ -n "$v" ] || continue
-  if perl -e 'alarm 20; exec @ARGV' ls "$v" >/dev/null 2>&1; then echo "· reads $v"; else echo "· !! cannot list $v within 20 s"; bad="$bad $v"; fi
-done <<VOLS
-$vols
-VOLS
-if [ -n "$bad" ]; then
-  echo "· !! look at this machine's screen for a waiting prompt (desktop $(hostname -s)) before going on"
-  echo "RESULT warn drives$bad"; exit 0
-fi
 echo "RESULT ok $after"
 EOS
 )
@@ -94,13 +83,18 @@ for m in "$@"; do
     out=$(ssh -t "$path" "sh /tmp/tailscale-upgrade.sh $WANT; rm -f /tmp/tailscale-upgrade.sh" 2>&1 | tee /dev/tty)
   fi
   res=$(printf '%s\n' "$out" | tr -d '\r' | sed -n 's/^RESULT //p' | tail -1)
+  drives=
   case "$res" in
-    ok*)   summary="$summary\n$m|ok|${res#ok }" ;;
-    warn*) summary="$summary\n$m|CHECK SCREEN|${res#warn }" ;;
-    *)     summary="$summary\n$m|failed|${res:-no result line (the session died?)}"
+    ok*)   # tailscaled is back: can both logins read this box's drives?
+           sleep 5
+           dout=$(sh "$here/drive-check" "$m" 2>&1 | tee /dev/tty)
+           drives=$(printf '%s\n' "$dout" | sed -n 's/^· verdict: //p' | tail -1)
+           summary="$summary\n$m|ok|${res#ok }|${drives:-drive-check gave no answer}" ;;
+    *)     summary="$summary\n$m|failed|${res:-no result line (the session died?)}|"
            echo "· to go back here: ln -sfn ../Cellar/tailscale/<old> \$(brew --prefix)/opt/tailscale && sudo launchctl kickstart -k system/sh.brew.tailscale" ;;
   esac
-  case "$res" in ok*) ;; *) printf '· stop here? [y/N] '; read -r a; [ "$a" = y ] && break ;; esac
+  case "$res:$drives" in ok*:ok|ok*:"no drives") ;; *) printf '· stop here? [y/N] '; read -r a; [ "$a" = y ] && break ;; esac
 done
 printf '\n━━ summary ━━\n'
-printf '%b\n' "$summary" | awk -F'|' 'NF { printf "  %-12s %-13s %s\n", $1, $2, $3 }'
+printf '%b\n' "$summary" | awk -F'|' 'NF { printf "  %-12s %-8s %-10s drives: %s\n", $1, $2, $3, $4 }'
+printf '%b\n' "$summary" | grep -q 'CHECK SCREEN' && echo "  CHECK SCREEN: answer the prompt at that box's screen, then: sh $here/drive-check <box>"
