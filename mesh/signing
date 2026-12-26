@@ -1,0 +1,43 @@
+#!/bin/sh
+# Gives our own Macs the means to sign as Dorky Robot LLC. Run it on one box; it reaches the others over the mesh's ssh.
+#   mesh/signing setup                          one new key, into a keychain of its own on each box, and the request Apple wants
+#   mesh/signing cert <developerID_application.cer>    the certificate Apple made from that request
+#   mesh/signing notary <AuthKey_X.p8> <key id> <issuer id>    what lets a box ask Apple to check an app
+#   mesh/signing check                          what each box is missing
+# The key never touches a disk outside those keychains and can't be copied out of them, so a new box means a new key and
+# certificate (`setup --again`). Not on the Studio (Alex's work only), nor on doug-mini or sara, which aren't ours.
+# Whoever gets into one of these boxes can sign as us; then revoke the certificate at developer.apple.com.
+set -eu; cd "$(dirname "$0")"
+BOXES="${SIGNING_BOXES:-mac2024 dorkyrobot1 dorkyrobot2 felixs-mac-mini mac2019}"; OUT=$HOME/Projects/apple-signing; ME=$(hostname -s); T=$(mktemp -d); chmod 700 "$T"; trap 'rm -rf "$T"' EXIT; bad=0
+die() { echo "signing: $*" >&2; exit 1; }
+# Tailscale ssh always says 0, so each side says for itself how it went.
+on() { b=$1; s=$2; if [ "$b" = mac2024 ] && [ "$ME" = felixs-mac-2024 ]; then sh -c "$s"; else ssh -o ConnectTimeout=10 -o BatchMode=yes "$b" "$s"; fi; }
+each() { for b in $BOXES; do r=$(on "$b" "$1" < "$2" 2>&1 | tail -3) || :; case "$r" in *DONE*) echo "$b: ok" ;; *) echo "$b: FAILED $r"; bad=1 ;; esac; done; }
+KC='K=$HOME/Library/Keychains/dorkyrobot-signing.keychain-db; D=$HOME/.config/dorkyrobot-signing; umask 077; set -e;'
+OPEN='security unlock-keychain -p "$(cat $D/password)" "$K"; t=$(mktemp -d); trap "rm -rf $t; security lock-keychain $K" EXIT;'
+case "${1:-}" in
+  setup)
+    [ ! -f "$OUT/DorkyRobot.certSigningRequest" ] || [ "${2:-}" = --again ] || die "there's a request already; --again makes a new key and leaves the old certificate useless"
+    /usr/bin/openssl req -new -newkey rsa:2048 -nodes -keyout "$T/k8" -out "$T/csr" -subj "/CN=Dorky Robot LLC/O=Dorky Robot LLC/C=US" 2>/dev/null; /usr/bin/openssl rsa -in "$T/k8" -out "$T/key" 2>/dev/null
+    { cat dorkyrobot-sign; echo; echo '#KEY#'; cat "$T/key"; } > "$T/in"
+    each "$KC"' t=$(mktemp -d); trap "rm -rf $t" EXIT; cat > $t/in; mkdir -p $HOME/.local/bin $D; sed "/^#KEY#$/,\$d" $t/in > $HOME/.local/bin/dorkyrobot-sign; chmod 755 $HOME/.local/bin/dorkyrobot-sign; sed "1,/^#KEY#$/d" $t/in > $t/key
+      if [ -f "$K" ]; then security delete-keychain "$K"; fi; p=$(/usr/bin/openssl rand -hex 32); printf %s "$p" > $D/password
+      security create-keychain -p "$p" "$K"; security set-keychain-settings "$K"; security unlock-keychain -p "$p" "$K"; security import $t/key -k "$K" -t priv -x -T /usr/bin/codesign >/dev/null
+      security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$p" "$K" >/dev/null 2>&1
+      eval "set -- $(security list-keychains -d user | tr "\n" " ")"; for k; do shift; [ "$k" = "$K" ] || set -- "$@" "$k"; done; security list-keychains -d user -s "$@" "$K"
+      security lock-keychain "$K"; echo DONE' "$T/in"
+    [ $bad = 0 ] || die "not on every box, so the request wasn't written; fix that and run it again"
+    mkdir -p "$OUT"; chmod 700 "$OUT"; cp "$T/csr" "$OUT/DorkyRobot.certSigningRequest"; echo "for Apple: $OUT/DorkyRobot.certSigningRequest" ;;
+  cert)
+    C=${2:?which file}; /usr/bin/openssl x509 -inform der -in "$C" -out "$T/c.pem" 2>/dev/null || cp "$C" "$T/c.pem"
+    /usr/bin/openssl x509 -in "$T/c.pem" -noout -subject | grep -q "Developer ID Application" || die "that isn't a Developer ID Application certificate"
+    [ "$(/usr/bin/openssl x509 -in "$T/c.pem" -noout -pubkey)" = "$(/usr/bin/openssl req -in "$OUT/DorkyRobot.certSigningRequest" -noout -pubkey)" ] || die "that certificate was made from another request, so our key doesn't fit it"
+    curl -fsS https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer | /usr/bin/openssl x509 -inform der -out "$T/g2.pem"; cat "$T/c.pem" "$T/g2.pem" > "$T/in"
+    each "$KC $OPEN"' awk -v d=$t "/BEGIN CERT/{n++} {print > (d \"/\" n \".pem\")}"; for f in $t/1.pem $t/2.pem; do security import $f -k "$K" >/dev/null 2>&1 || :; done; security find-identity -v -p codesigning "$K" | grep "Developer ID Application" && echo DONE' "$T/in" ;;
+  notary)
+    F=${2:?which .p8}; I=${3:?key id}; U=${4:?issuer id}; case "$I$U" in *[!0-9A-Za-z-]*) die "that key id or issuer id looks wrong" ;; esac
+    each "$KC $OPEN"' cat > $t/k.p8; xcrun notarytool store-credentials dorkyrobot --key $t/k.p8 --key-id '"$I"' --issuer '"$U"' --keychain "$K" && echo DONE' "$F" ;;
+  check) for b in $BOXES; do echo "$b: $(on "$b" '$HOME/.local/bin/dorkyrobot-sign check 2>&1' < /dev/null | tail -1)"; done ;;
+  *) sed -n '2,10p' "$0"; exit 2 ;;
+esac
+exit $bad

@@ -1,0 +1,25 @@
+#!/bin/sh
+# Signs as Dorky Robot LLC on this box, with nobody at the screen, and has Apple check the result.
+#   dorkyrobot-sign code [codesign options] <file or .app>…    hardened runtime and Apple's timestamp are always on
+#   dorkyrobot-sign notarize <App.app | .dmg | .pkg | .zip>     waits for Apple's answer, and staples it on where that's possible
+#   dorkyrobot-sign check                                       what this box is still missing
+# Sign inside out: what holds the others goes last. The key is in a keychain of its own that can't be copied out;
+# `mesh/signing` puts it here. The keychain is unlocked only for the length of a command.
+set -eu
+K=$HOME/Library/Keychains/dorkyrobot-signing.keychain-db; P=$HOME/.config/dorkyrobot-signing/password; N=dorkyrobot
+die() { echo "dorkyrobot-sign: $*" >&2; exit 1; }
+[ -f "$K" ] && [ -f "$P" ] || die "this box has no signing key (mesh/signing setup)"
+id() { security find-identity -v -p codesigning "$K" | sed -n 's/^ *[0-9]*) \([0-9A-F]\{40\}\) "Developer ID Application: .*/\1/p' | head -1; }
+security unlock-keychain -p "$(cat "$P")" "$K"; trap 'security lock-keychain "$K" 2>/dev/null || :' EXIT
+V=${1:-check}; [ $# -eq 0 ] || shift
+case "$V" in
+  code) I=$(id); [ -n "$I" ] || die "no certificate here yet (mesh/signing cert <file>)"; codesign -f -s "$I" --keychain "$K" -o runtime --timestamp "$@" ;;
+  notarize)
+    A=${1:?which one}; [ -e "$A" ] || die "there's no $A"; F=$A; Z=
+    case "$A" in *.app|*.app/) A=${A%/}; Z=$(mktemp -d); F=$Z/$(basename "$A" .app).zip; ditto -c -k --keepParent "$A" "$F" ;; esac
+    R=$(xcrun notarytool submit "$F" --keychain-profile "$N" --keychain "$K" --wait 2>&1) || :; [ -z "$Z" ] || rm -rf "$Z"
+    case "$R" in *"status: Accepted"*) ;; *) echo "$R" >&2; J=$(echo "$R" | sed -n 's/^ *id: //p' | head -1); [ -z "$J" ] || xcrun notarytool log "$J" --keychain-profile "$N" --keychain "$K" >&2 || :; die "Apple didn't accept it" ;; esac
+    case "$A" in *.zip) echo "accepted (a zip can't be stapled: Macs ask Apple when it's opened)" ;; *) xcrun stapler staple -q "$A"; xcrun stapler validate -q "$A"; echo "accepted and stapled: $A" ;; esac ;;
+  check) M=; [ -n "$(id)" ] || M="$M certificate"; xcrun notarytool history --keychain-profile "$N" --keychain "$K" >/dev/null 2>&1 || M="$M notary-key"; [ -z "$M" ] && echo "ready" || { echo "missing:$M"; exit 1; } ;;
+  *) sed -n '2,8p' "$0"; exit 2 ;;
+esac
