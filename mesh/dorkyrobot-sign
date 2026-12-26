@@ -9,7 +9,15 @@ set -eu
 K=$HOME/Library/Keychains/dorkyrobot-signing.keychain-db; P=$HOME/.config/dorkyrobot-signing/password; N=dorkyrobot
 die() { echo "dorkyrobot-sign: $*" >&2; exit 1; }
 [ -f "$K" ] && [ -f "$P" ] || die "this box has no signing key (mesh/signing setup)"
-id() { security find-identity -v -p codesigning "$K" | sed -n 's/^ *[0-9]*) \([0-9A-F]\{40\}\) "Developer ID Application: .*/\1/p' | head -1; }
+# Not `find-identity -v`: over ssh it calls a good certificate invalid (12-26). Signing itself is the judge.
+id() { security find-identity -p codesigning "$K" | sed -n 's/^ *[0-9]*) \([0-9A-F]\{40\}\) "Developer ID Application: .*/\1/p' | head -1; }
+# On macOS 15 an ssh session can't see a keychain of ours at all, so there launchd runs this again and we wait for it.
+if [ -z "${DR_SIGN_AGENT:-}" ] && [ "$(sw_vers -productVersion | cut -d. -f1)" -lt 26 ] && ! security list-keychains | grep -q dorkyrobot-signing; then
+  W=$(mktemp -d); J=com.dorkyrobot.sign.$$; q() { printf "'%s' " "$(printf %s "$1" | sed "s/'/'\\\\''/g")"; }
+  { echo "cd $(q "$PWD") && export DR_SIGN_AGENT=1 PATH=$(q "$PATH")"; printf 'sh '; for a in "$0" "$@"; do q "$a"; done; echo; echo "echo \$? > $W/rc; launchctl remove $J"; } > "$W/run"
+  launchctl submit -l "$J" -o "$W/out" -e "$W/err" -- /bin/sh "$W/run"; i=0; while [ ! -s "$W/rc" ] && [ $i -lt 3600 ]; do sleep 1; i=$((i+1)); done
+  cat "$W/out" 2>/dev/null; cat "$W/err" >&2 2>/dev/null; R=$(cat "$W/rc" 2>/dev/null || echo 1); rm -f "$W/run" "$W/out" "$W/err" "$W/rc"; rmdir "$W"; exit "$R"
+fi
 security unlock-keychain -p "$(cat "$P")" "$K"; trap 'security lock-keychain "$K" 2>/dev/null || :' EXIT
 V=${1:-check}; [ $# -eq 0 ] || shift
 case "$V" in

@@ -3,6 +3,7 @@
 #   mesh/signing setup                          one new key, into a keychain of its own on each box, and the request Apple wants
 #   mesh/signing cert <developerID_application.cer>    the certificate Apple made from that request
 #   mesh/signing notary <AuthKey_X.p8> <key id> <issuer id>    what lets a box ask Apple to check an app
+#   mesh/signing tool                           only dorkyrobot-sign again, after a change to it
 #   mesh/signing check                          what each box is missing
 # The key never touches a disk outside those keychains and can't be copied out of them, so a new box means a new key and
 # certificate (`setup --again`). Not on the Studio (Alex's work only), nor on doug-mini or sara, which aren't ours.
@@ -33,11 +34,12 @@ case "${1:-}" in
     /usr/bin/openssl x509 -in "$T/c.pem" -noout -subject | grep -q "Developer ID Application" || die "that isn't a Developer ID Application certificate"
     [ "$(/usr/bin/openssl x509 -in "$T/c.pem" -noout -pubkey)" = "$(/usr/bin/openssl req -in "$OUT/DorkyRobot.certSigningRequest" -noout -pubkey)" ] || die "that certificate was made from another request, so our key doesn't fit it"
     curl -fsS https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer | /usr/bin/openssl x509 -inform der -out "$T/g2.pem"; cat "$T/c.pem" "$T/g2.pem" > "$T/in"
-    each "$KC $OPEN"' awk -v d=$t "/BEGIN CERT/{n++} {print > (d \"/\" n \".pem\")}"; for f in $t/1.pem $t/2.pem; do security import $f -k "$K" >/dev/null 2>&1 || :; done; security find-identity -v -p codesigning "$K" | grep "Developer ID Application" && echo DONE' "$T/in" ;;
+    each "$KC $OPEN"' awk -v d=$t "/BEGIN CERT/{n++} {print > (d \"/\" n \".pem\")}"; for f in $t/1.pem $t/2.pem; do security import $f -k "$K" >/dev/null 2>&1 || :; done; security find-identity -p codesigning "$K" | grep "Developer ID Application" && echo DONE' "$T/in" ;;
   notary)
     F=${2:?which .p8}; I=${3:?key id}; U=${4:?issuer id}; case "$I$U" in *[!0-9A-Za-z-]*) die "that key id or issuer id looks wrong" ;; esac
     each "$KC $OPEN"' cat > $t/k.p8; xcrun notarytool store-credentials dorkyrobot --key $t/k.p8 --key-id '"$I"' --issuer '"$U"' --keychain "$K" && echo DONE' "$F" ;;
+  tool) each 'umask 077; mkdir -p $HOME/.local/bin; cat > $HOME/.local/bin/.dr-sign.new; chmod 755 $HOME/.local/bin/.dr-sign.new; mv $HOME/.local/bin/.dr-sign.new $HOME/.local/bin/dorkyrobot-sign; echo DONE' dorkyrobot-sign ;;
   check) for b in $BOXES; do echo "$b: $(on "$b" '$HOME/.local/bin/dorkyrobot-sign check 2>&1' < /dev/null | tail -1)"; done ;;
-  *) sed -n '2,10p' "$0"; exit 2 ;;
+  *) sed -n '2,11p' "$0"; exit 2 ;;
 esac
 exit $bad
