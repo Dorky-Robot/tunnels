@@ -13,8 +13,8 @@
 #
 # Pinned: change NODE_VERSION and NODE_SHA256 together, from https://nodejs.org/dist/<v>/SHASUMS256.txt.
 set -euo pipefail
-NODE_VERSION=v26.12.1
-NODE_SHA256=1901d539912c02afa10d1cc126943a8855a7eedebe830119463470db5e6c59e8
+NODE_VERSION=v26.15.1
+NODE_SHA256=61736b6519adcc3142aba5a7cffe0763cd750f96b58a27ea4c95f109d9fe6515
 NAME=${1:?name, e.g. dogtopia}
 IDENT=${2:?identifier, e.g. com.dogtopia.server}
 DEST_DIR=${PROGRAM_DIR:-$HOME/.local/bin}
